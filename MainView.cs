@@ -13,8 +13,8 @@ namespace TVHotkeys {
         readonly ActionButton path=new ActionButton("",Face.Path);
         readonly ActionButton find=new ActionButton("自动查找",Face.Link,"search");
         readonly ActionButton choose=new ActionButton("浏览",Face.Default,"folder");
-        readonly ActionButton plant=new ActionButton("P1  植物",Face.Choice,"plant");
-        readonly ActionButton zombie=new ActionButton("P2  僵尸",Face.Choice,"zombie");
+        readonly ActionButton plant=new ActionButton("植物",Face.Choice,"plant");
+        readonly ActionButton zombie=new ActionButton("僵尸",Face.Choice,"zombie");
         readonly ActionButton keypad=new ActionButton("启用数字小键盘",Face.Tick);
         readonly ActionButton calibrate=new ActionButton("卡槽校准",Face.Default,"locate");
         readonly ActionButton arm=new ActionButton("启用快捷键",Face.Primary,"play");
@@ -71,8 +71,8 @@ namespace TVHotkeys {
             Add(settings,calibrate,28,262,152,42,14);
             Add(settings,arm,191,262,305,42,-15);
             Caption(help,"选好游戏程序和阵营，点击「启用快捷键」后切回对战。",28,13,472,34,15,Theme.Ink);
-            KeyRow(57,"1 – 6","从左到右选择本方卡片，鼠标左键放置。");
-            KeyRow(100,"F7","切换植物和僵尸阵营。");
+            KeyRow(57,"1 – 7","从左到右选卡，有第七张时可按 7。左键放置。");
+            KeyRow(100,"F7","在助手或对战中切换阵营。");
             KeyRow(143,"F8","暂停或恢复快捷键。");
             Rule(help,194);
             Caption(help,"选卡有偏移？",28,204,465,29,-14,Theme.Ink);
@@ -88,7 +88,7 @@ namespace TVHotkeys {
             arm.Click+=(s,e)=>Toggle();
             keypad.Click+=(s,e)=>{cfg.Keypad=!cfg.Keypad;Save();RefreshStatus();};
             calibrateMenu.Items.Add("开始校准",null,(s,e)=>StartCalibration());
-            calibrateMenu.Items.Add("恢复本方默认位置",null,(s,e)=>{cfg.Points=null;Save();CancelCalibration();});
+            calibrateMenu.Items.Add("恢复本方默认位置",null,(s,e)=>{cfg.ResetPoints();Save();CancelCalibration();});
             calibrate.Click+=(s,e)=>{
                 if(calibrating!=0) CancelCalibration();
                 else calibrateMenu.Show(calibrate,new Point(0,calibrate.Height));
@@ -176,7 +176,7 @@ namespace TVHotkeys {
             calibrate.Text=calibrating>0?"取消校准":"卡槽校准";
             status.Text=!stored?"设置仅本次有效，无法保存。":note??"";
             status.Visible=status.Text.Length>0;
-            tray.Text="PvZ TV Hotkeys · "+(armed?(cfg.Zombie?"P2 僵尸":"P1 植物"):state.Text);
+            tray.Text="PvZ TV Hotkeys · "+(armed?(cfg.Zombie?"僵尸":"植物"):state.Text);
             foreach(var b in new[]{plant,zombie,keypad,arm,state,path}) b.Invalidate();
         }
         void DisposeView() {

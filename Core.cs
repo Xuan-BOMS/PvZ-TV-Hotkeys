@@ -100,11 +100,19 @@ namespace TVHotkeys {
         [DataMember] public string Game=null;
         [DataMember] public bool Zombie=false;
         [DataMember] public bool Keypad=false;
-        [DataMember] public int[] PlantPoints, ZombiePoints;
-        internal int[] Points {
-            get { return Zombie ? ZombiePoints : PlantPoints; }
-            set { if (Zombie) ZombiePoints=value; else PlantPoints=value; }
+        [DataMember(EmitDefaultValue=false)] public int[] PlantSix, PlantSeven, ZombieSix, ZombieSeven;
+        internal int[] Points(int count) {
+            if(count==6) return Zombie?ZombieSix:PlantSix;
+            return Zombie?ZombieSeven:PlantSeven;
         }
+        internal void SetPoints(int count,int[] points) {
+            if(Zombie) {
+                if(count==6) ZombieSix=points; else ZombieSeven=points;
+            } else {
+                if(count==6) PlantSix=points; else PlantSeven=points;
+            }
+        }
+        internal void ResetPoints() { SetPoints(6,null);SetPoints(7,null); }
         internal static Settings Load() {
             try {
                 if (new FileInfo(FileName).Length < 16384)
@@ -127,13 +135,21 @@ namespace TVHotkeys {
     }
 
     internal struct Layout {
-        public double X,Y,Sx,Sy;
-        internal Layout(double x,double y,double sx,double sy) { X=x;Y=y;Sx=sx;Sy=sy; }
+        readonly double X,Y;
+        readonly double Sx,Sy;
+        int plants,zombies;
+        static readonly int[] RailRows={78,96,113,134}, SeamRows={76,85,96,107,116,123,129};
+        internal Layout(double x,double y,double sx,double sy) { X=x;Y=y;Sx=sx;Sy=sy;plants=zombies=0; }
         internal Point At(double x,double y) {
             return new Point((int)Math.Round(X+x*Sx), (int)Math.Round(Y+y*Sy));
         }
+        internal int Count(bool zombie) { return zombie?zombies:plants; }
+        static int Step(int count) { return count==6?59:51; }
+        static int First(bool zombie,int count) { return count==6?(zombie?688:304):(zombie?683:298); }
         internal Point Slot(bool zombie,int index) {
-            return At((zombie?686:303)+59*index,102);
+            int count=Count(zombie);
+            if(index<0 || index>=count) throw new ArgumentOutOfRangeException("index");
+            return At(First(zombie,count)+Step(count)*index,102);
         }
         internal static IEnumerable<Layout> Options(Size size) {
             double w=size.Width/1280.0,h=size.Height/720.0,fit=Math.Min(w,h);
@@ -143,14 +159,14 @@ namespace TVHotkeys {
                 if (w<h) yield return new Layout((size.Width-1280*h)/2,0,h,h);
             }
         }
-        internal static bool Brown(Color c) {
+        static bool Brown(Color c) {
             return c.R>=83 && c.R<=247 && c.G>=32 && c.G<=137 && c.B<=82 &&
                 c.R>1.52*c.G && c.G>1.36*c.B;
         }
-        internal static bool Purple(Color c) {
+        static bool Purple(Color c) {
             return c.R>=65 && c.R<=185 && Math.Abs(c.R-c.G)<=13 && c.B-c.G>=19 && c.B-c.G<=62;
         }
-        bool Near(Bitmap bit, Point p, bool purple) {
+        static bool Near(Bitmap bit, Point p, bool purple) {
             for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
                 int x=p.X+dx,y=p.Y+dy;
                 if(x<0 || y<0 || x>=bit.Width || y>=bit.Height) continue;
@@ -159,41 +175,95 @@ namespace TVHotkeys {
             }
             return false;
         }
-        internal bool Visible(Bitmap bit) {
-            int left=0,right=0,rowsA=0,rowsB=0;
-            foreach(int y in new[]{78,96,113,134}) {
+        bool HasRails(Bitmap bit) {
+            int left=0,right=0,railsA=0,railsB=0;
+            foreach(int y in RailRows) {
                 if(Near(bit,At(201,y),false)) left++;
                 if(Near(bit,At(1088,y),true)) right++;
             }
             if(left<3 || right<3) return false;
             for(int i=0;i<6;i++) {
-                int a=303+59*i,b=686+59*i;
-                if(Near(bit,At(a,64),false) && Near(bit,At(a,140),false)) rowsA++;
-                if(Near(bit,At(b,64),true) && Near(bit,At(b,140),true)) rowsB++;
+                int a=304+59*i,b=688+59*i;
+                if(Near(bit,At(a,64),false) && Near(bit,At(a,140),false)) railsA++;
+                if(Near(bit,At(b,64),true) && Near(bit,At(b,140),true)) railsB++;
             }
-            return rowsA>=3 && rowsB>=3;
+            return railsA>=3 && railsB>=3;
         }
-        internal bool Calibrated(int[] pts,bool zombie,Size size) {
-            if(pts==null || pts.Length!=6 || pts[0]!=size.Width || pts[1]!=size.Height) return false;
-            var p=Slot(zombie,0);
-            var q=Slot(zombie,5);
-            return Math.Abs((double)pts[2]-p.X)<=Sx*23 && Math.Abs((double)pts[3]-p.Y)<=Sy*29 &&
-                Math.Abs((double)pts[4]-q.X)<=Sx*23 && Math.Abs((double)pts[5]-q.Y)<=Sy*29 &&
-                Math.Abs((double)pts[3]-pts[5])<=Sy*20;
+        static int Luma(Color c) { return (2*c.R+3*c.G+c.B)/6; }
+        int Luma(Bitmap bit,double x,int y) {
+            var p=At(x,y);
+            return Luma(bit.GetPixel(p.X,p.Y));
         }
-        internal Point Target(int index, Settings cfg,Size size) {
-            if(index<0 || index>5) throw new ArgumentOutOfRangeException("index");
-            var a=cfg.Points;
-            if(!Calibrated(a,cfg.Zombie,size)) return Slot(cfg.Zombie,index);
-            return new Point((int)Math.Round(a[2]+(a[4]-a[2])*index/5.0),
-                             (int)Math.Round(a[3]+(a[5]-a[3])*index/5.0));
+        bool Seam(Bitmap bit,bool zombie,double x) {
+            int dark=0,c0=0,c1=0,c2=0;
+            int r=zombie?68:110,g=zombie?69:50,b=zombie?104:19;
+            foreach(int row in SeamRows) {
+                var mid=At(x,row);
+                var a=bit.GetPixel(At(x-2,row).X,mid.Y);
+                var c=bit.GetPixel(mid.X,mid.Y);
+                var d=bit.GetPixel(At(x+2,row).X,mid.Y);
+                if(CloseColor(a,r,g,b)) c0++;
+                if(CloseColor(c,r,g,b)) c1++;
+                if(CloseColor(d,r,g,b)) c2++;
+                int left=Math.Max(Luma(bit,x-8,row),Luma(bit,x-6,row));
+                int right=Math.Max(Luma(bit,x+6,row),Luma(bit,x+8,row));
+                if(Math.Min(left,right)-Math.Min(Luma(a),Math.Min(Luma(c),Luma(d)))>=9) dark++;
+            }
+            return c0>=5 || c1>=5 || c2>=5 || dark>=6;
+        }
+        static bool CloseColor(Color c,int r,int g,int b) {
+            return Math.Abs(c.R-r)<=24 && Math.Abs(c.G-g)<=24 && Math.Abs(c.B-b)<=24;
+        }
+        int CountSeams(Bitmap bit,bool zombie,int count) {
+            double x=count==6?(zombie?716:333):(zombie?708:323);
+            int hits=0;
+            for(int i=0;i<count-1;i++)
+                if(Seam(bit,zombie,x+i*Step(count))) hits++;
+            return hits;
+        }
+        int DetectCount(Bitmap bit,bool zombie) {
+            var a=At(zombie?650:260,76);
+            var b=At(zombie?1015:630,129);
+            if(a.X<0 || a.Y<0 || b.X>=bit.Width || b.Y>=bit.Height) return 0;
+            int six=CountSeams(bit,zombie,6),seven=CountSeams(bit,zombie,7);
+            if(six>=3 && six>=seven+2) return 6;
+            if(seven>=3 && seven>=six+2) return 7;
+            return 0;
+        }
+        internal bool NearSlot(bool zombie,int index,Point p) {
+            if(index<0 || index>=Count(zombie)) return false;
+            var center=Slot(zombie,index);
+            return Math.Abs((double)p.X-center.X)<=18*Sx && Math.Abs((double)p.Y-center.Y)<=26*Sy;
+        }
+        static Point Interpolate(int[] a,int index) {
+            return new Point((int)Math.Round(a[2]+((double)a[4]-a[2])*index/5),
+                             (int)Math.Round(a[3]+((double)a[5]-a[3])*index/5));
+        }
+        internal bool Calibrated(int[] points,bool zombie,Size size) {
+            int count=Count(zombie);
+            if(count==0 || points==null || points.Length!=6 || points[0]!=size.Width || points[1]!=size.Height) return false;
+            if(!NearSlot(zombie,0,new Point(points[2],points[3])) || !NearSlot(zombie,5,new Point(points[4],points[5])) ||
+               Math.Abs((double)points[3]-points[5])>20*Sy) return false;
+            for(int i=1;i<count;i++)
+                if(!NearSlot(zombie,i,Interpolate(points,i))) return false;
+            return true;
+        }
+        internal Point Target(int index,Settings cfg,Size size) {
+            var center=Slot(cfg.Zombie,index);
+            var points=cfg.Points(Count(cfg.Zombie));
+            return Calibrated(points,cfg.Zombie,size)?Interpolate(points,index):center;
         }
         internal static bool Detect(Bitmap bit,Size size,out Layout map) {
-            foreach(var candidate in Options(size)) {
-                if(candidate.Visible(bit)) { map=candidate; return true; }
-            }
             map=new Layout();
-            return false;
+            foreach(var option in Options(size)) {
+                if(!option.HasRails(bit)) continue;
+                var candidate=option;
+                candidate.plants=option.DetectCount(bit,false);
+                candidate.zombies=option.DetectCount(bit,true);
+                if(candidate.plants!=0 && candidate.zombies!=0) { map=candidate;return true; }
+                if(map.plants==0 && map.zombies==0 && (candidate.plants!=0 || candidate.zombies!=0)) map=candidate;
+            }
+            return map.plants!=0 || map.zombies!=0;
         }
     }
 

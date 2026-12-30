@@ -23,20 +23,23 @@ namespace TVHotkeys {
     }
 
     sealed partial class MainForm : Form {
-        readonly Settings cfg=Settings.Load();
+        readonly Settings cfg;
+        readonly Func<bool> saveSettings;
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer { Interval=125 };
         readonly Keyboard keyboard;
         bool armed, loading, exiting, ready;
-        int pid, calibrating;
+        int pid, calibrating, firstCount;
         Point first;
-        Rectangle bounds, firstBounds;
+        Size firstSize;
         IntPtr gameWindow, firstWindow;
         long lastCheck;
         string note;
         bool stored=true;
 
-        internal MainForm() {
+        internal MainForm(Settings settings=null,Func<bool> persist=null) {
+            cfg=settings??Settings.Load();
+            saveSettings=persist??cfg.Save;
             BuildView();
             keyboard=new Keyboard(OnKey);
             tray=new NotifyIcon { Icon=Icon,Text=Text,Visible=true };
@@ -63,7 +66,7 @@ namespace TVHotkeys {
             base.Dispose(disposing);
         }
         void Open() { ShowPage(false);Show();WindowState=FormWindowState.Normal;Activate(); }
-        void Save() { stored=cfg.Save(); }
+        void Save() { stored=saveSettings(); }
         async void Scan() {
             if(loading || exiting) return;
             loading=true;
@@ -134,26 +137,35 @@ namespace TVHotkeys {
                 } catch(Exception) { return; }
             }
             try {
+                Rectangle bounds;
                 Layout layout;
                 ready=Win.Bounds(gameWindow,out bounds) && Win.ReadHud(bounds,out layout);
             } catch(Exception) { ready=false; }
             lastCheck=Stopwatch.GetTimestamp();
         }
 
+        protected override bool ProcessCmdKey(ref Message msg,Keys keyData) {
+            if(keyData==Keys.F7) {
+                if((msg.LParam.ToInt64() & (1L<<30))==0) SelectSide(!cfg.Zombie);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg,keyData);
+        }
         bool OnKey(int key,bool firstDown) {
             if(!Active() || Win.Busy() || loading) return false;
             if(key==(int)Keys.F8 && (ready || armed)) {
                 if(firstDown) BeginInvoke(new Action(Toggle));
                 return true;
             }
-            if(!ready || !armed) return false;
-            if(key==(int)Keys.F7 && calibrating==0) {
+            if(!armed) return false;
+            if(key==(int)Keys.F7 && (ready || calibrating>0)) {
                 if(firstDown) BeginInvoke(new Action(()=> { if(Active()) SelectSide(!cfg.Zombie); }));
                 return true;
             }
+            if(!ready && calibrating==0) return false;
             int digit=key-(int)Keys.D1;
-            if(cfg.Keypad && key>=(int)Keys.NumPad1 && key<=(int)Keys.NumPad6) digit=key-(int)Keys.NumPad1;
-            if(digit<0 || digit>5) return false;
+            if(cfg.Keypad && key>=(int)Keys.NumPad1 && key<=(int)Keys.NumPad7) digit=key-(int)Keys.NumPad1;
+            if(digit<0 || digit>6) return false;
             if(calibrating>0 && digit!=(calibrating==1?0:5)) return true;
             if(firstDown) BeginInvoke(new Action(()=>HandleSlot(digit)));
             return true;
@@ -163,9 +175,18 @@ namespace TVHotkeys {
             try {
                 Rectangle live;
                 Layout map;
-                if(!Win.Bounds(gameWindow,out live) || live!=bounds || !Win.ReadHud(bounds,out map)) return;
-                if(calibrating>0) { CaptureSlot(digit,map);return; }
-                if(Win.Select(gameWindow,pid,bounds,map.Target(digit,cfg,bounds.Size))) {
+                if(!Win.Bounds(gameWindow,out live) || !Win.ReadHud(live,out map) || map.Count(cfg.Zombie)==0) {
+                    if(calibrating>0) CalibrationHint("未识别到本方卡栏，请回到对战画面后重试。");
+                    return;
+                }
+                if(calibrating>0) {
+                    var p=Cursor.Position;
+                    p.Offset(-live.Left,-live.Top);
+                    CaptureSlot(digit,map,p,live.Size);
+                    return;
+                }
+                if(digit>=map.Count(cfg.Zombie)) return;
+                if(Win.Select(gameWindow,pid,live,map.Target(digit,cfg,live.Size))) {
                     if(note==null) return;
                     note=null;
                 } else note="选卡失败，请检查鼠标位置和窗口权限。";
@@ -179,28 +200,39 @@ namespace TVHotkeys {
             note="鼠标移到本方第 1 张卡片中心，按 1。";
             RefreshStatus();
         }
-        void CaptureSlot(int digit,Layout map) {
-            if(digit!=(calibrating==1?0:5)) return;
-            var p=Cursor.Position;
-            var expected=map.Slot(cfg.Zombie,digit);
-            p.Offset(-bounds.Left,-bounds.Top);
-            if(Math.Abs(p.X-expected.X)>23*map.Sx || Math.Abs(p.Y-expected.Y)>29*map.Sy) return;
-            if(calibrating==1) {
-                first=p;firstBounds=bounds;firstWindow=gameWindow;calibrating=2;
-                note="鼠标移到本方第 6 张卡片中心，按 6。";
-                tray.ShowBalloonTip(2800,"PvZ TV 快捷键",note,ToolTipIcon.Info);
-            } else {
-                int[] points={bounds.Width,bounds.Height,first.X,first.Y,p.X,p.Y};
-                if(firstWindow!=gameWindow || firstBounds.Size!=bounds.Size || !map.Calibrated(points,cfg.Zombie,bounds.Size)) {
-                    calibrating=1;
-                    note="窗口或坐标发生变化。请从第 1 张卡重新校准。";
-                } else {
-                    cfg.Points=points;Save();calibrating=0;
-                    note="校准完成。";
-                }
-                tray.ShowBalloonTip(2800,"PvZ TV 快捷键",note,ToolTipIcon.Info);
-            }
+        void CalibrationHint(string message) {
+            note=message;
+            if(tray.Visible) tray.ShowBalloonTip(2800,"PvZ TV 快捷键",message,ToolTipIcon.Info);
             RefreshStatus();
+        }
+        void CaptureSlot(int digit,Layout map,Point p,Size size) {
+            if(calibrating==0 || digit!=(calibrating==1?0:5)) return;
+            int count=map.Count(cfg.Zombie);
+            if(calibrating==2 && (firstWindow!=gameWindow || firstSize!=size || firstCount!=count)) {
+                calibrating=1;
+                CalibrationHint("卡栏或窗口有变化，请重新从第 1 张卡开始。");
+                return;
+            }
+            if(!map.NearSlot(cfg.Zombie,digit,p)) {
+                CalibrationHint(digit==0?"请将鼠标移到本方第 1 张卡中心，再按 1。":
+                    "请将鼠标移到本方第 6 张卡中心，再按 6。");
+                return;
+            }
+            if(calibrating==1) {
+                first=p;firstSize=size;firstWindow=gameWindow;firstCount=count;calibrating=2;
+                CalibrationHint("鼠标移到本方第 6 张卡片中心，按 6。");
+                return;
+            }
+            int[] points={size.Width,size.Height,first.X,first.Y,p.X,p.Y};
+            if(!map.Calibrated(points,cfg.Zombie,size)) {
+                calibrating=1;
+                CalibrationHint("两次落点偏差较大，请从第 1 张卡重新校准。");
+                return;
+            }
+            cfg.SetPoints(count,points);
+            Save();
+            calibrating=0;
+            CalibrationHint(stored?"校准完成。":"校准仅本次有效，设置无法保存。");
         }
     }
 
@@ -223,7 +255,7 @@ namespace TVHotkeys {
         IntPtr OnEvent(int code,IntPtr wp,IntPtr lp) {
             if(code==0 && (Marshal.ReadInt32(lp,8)&0x10)==0) {
                 int k=Marshal.ReadInt32(lp), message=wp.ToInt32();
-                if((k>=49 && k<=54) || (k>=97 && k<=102) || k==(int)Keys.F7 || k==(int)Keys.F8) {
+                if((k>=(int)Keys.D1 && k<=(int)Keys.D7) || (k>=(int)Keys.NumPad1 && k<=(int)Keys.NumPad7) || k==(int)Keys.F7 || k==(int)Keys.F8) {
                     if(message==0x101 || message==0x105) {
                         down[k]=false;
                         if(eaten[k]) { eaten[k]=false;return (IntPtr)1; }

@@ -1,5 +1,8 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -13,7 +16,107 @@ class Probe {
     [DllImport("SDL3.dll")] static extern byte SDL_PollEvent(IntPtr buffer);
     [DllImport("SDL3.dll")] static extern void SDL_Quit();
     static void Check(bool ok,string msg){if(!ok)throw new Exception(msg);}
-    static void ProbeSdl(string dll){
+    static readonly Size Native=new Size(1280,720);
+    static readonly int[] Widths={600,640,800,960,1280,1366,1600,1920,2560,3840};
+    static int First(bool zombie,int count) {return count==6?(zombie?688:304):(zombie?683:298);}
+    static int Step(int count) {return count==6?59:51;}
+    internal static Bitmap Fixture(int plants,int zombies) {
+        var b=new Bitmap(1280,146);
+        using(var g=Graphics.FromImage(b)) {
+            g.Clear(Color.Black);
+            using(var brown=new SolidBrush(Color.FromArgb(160,90,60))) g.FillRectangle(brown,196,59,444,85);
+            using(var purple=new SolidBrush(Color.FromArgb(108,106,147))) g.FillRectangle(purple,651,59,443,85);
+            for(int side=0;side<2;side++) {
+                bool zombie=side==1;
+                int count=zombie?zombies:plants;
+                using(var seam=new SolidBrush(zombie?Color.FromArgb(68,69,104):Color.FromArgb(110,50,19))) {
+                    int start=zombie?655:274;
+                    g.FillRectangle(seam,start,67,357,70);
+                }
+                for(int i=0;i<count;i++) {
+                    int step=Step(count),x=First(zombie,count)+i*step;
+                    g.FillRectangle(Brushes.DarkSlateGray,x-step/2+5,68,step-9,68);
+                    g.FillRectangle(zombie?Brushes.MediumSlateBlue:Brushes.OliveDrab,x-step/2+7,72,step-13,60);
+                    if(i%2==1) g.FillEllipse(Brushes.DarkOliveGreen,x-13,78,26,39);
+                }
+            }
+        }
+        return b;
+    }
+    static Layout Verified(Bitmap b,Size size,int plants,int zombies,Point origin,Size imageSize) {
+        Layout layout;
+        Check(Layout.Detect(b,size,out layout),"HUD detection "+size);
+        for(int side=0;side<2;side++) {
+            bool zombie=side==1;
+            int count=zombie?zombies:plants;
+            Check(layout.Count(zombie)==count,"HUD count "+size+" side "+side);
+            for(int i=0;i<count;i++) {
+                int x=origin.X+(int)Math.Round((First(zombie,count)+i*Step(count))*imageSize.Width/1280.0);
+                int y=origin.Y+(int)Math.Round(102*imageSize.Height/720.0);
+                var slot=layout.Slot(zombie,i);
+                Check(Math.Abs(slot.X-x)<=1 && Math.Abs(slot.Y-y)<=1,"slot mapping "+size+" side "+side+" index "+i);
+            }
+        }
+        return layout;
+    }
+    static void VerifyScales(Bitmap sample,int plants,int zombies) {
+        foreach(int w in Widths) {
+            var size=new Size(w,(int)Math.Round(w*9.0/16));
+            using(var b=new Bitmap(sample,w,(int)Math.Ceiling(146*w/1280.0)))
+                Verified(b,size,plants,zombies,Point.Empty,size);
+        }
+        foreach(var size in new[]{new Size(1280,800),new Size(1600,720),new Size(1200,720)}) {
+            int w=Math.Min(size.Width,(int)Math.Round(size.Height*1280.0/720));
+            int h=(int)Math.Round(w*720.0/1280);
+            var origin=new Point((size.Width-w)/2,(size.Height-h)/2);
+            var imageSize=new Size(w,h);
+            using(var b=new Bitmap(size.Width,origin.Y+(int)Math.Ceiling(146*w/1280.0)+2))
+            using(var g=Graphics.FromImage(b)) {
+                g.Clear(Color.Black);
+                g.InterpolationMode=InterpolationMode.HighQualityBilinear;
+                g.DrawImage(sample,origin.X,origin.Y,w,(int)Math.Ceiling(146*w/1280.0));
+                Verified(b,size,plants,zombies,origin,imageSize);
+            }
+        }
+    }
+    static void ProbeCalibration(Layout a,Layout b) {
+        var cfg=new Settings();
+        for(int side=0;side<2;side++) {
+            cfg.Zombie=side==1;
+            foreach(var m in new[]{a,b}) {
+                int count=m.Count(cfg.Zombie);
+                var first=m.Slot(cfg.Zombie,0);
+                var sixth=m.Slot(cfg.Zombie,5);
+                var points=new[]{1280,720,first.X+2,first.Y+3,sixth.X+4,sixth.Y+3};
+                Check(m.Calibrated(points,cfg.Zombie,Native),"correct endpoints");
+                Check(!m.NearSlot(cfg.Zombie,5,m.Slot(cfg.Zombie,4)),"wrong card rejected");
+                Check(!m.Calibrated(points,cfg.Zombie,new Size(1280,800)),"calibration resized");
+                var other=count==6?b:a;
+                Check(!other.Calibrated(points,cfg.Zombie,Native),"wrong slot layout rejected");
+                Check(m.Target(5,cfg,Native)==sixth,"no calibration borrowed between sides or layouts");
+                cfg.SetPoints(count,points);
+                Check(m.Target(5,cfg,Native)==new Point(sixth.X+4,sixth.Y+3),"calibrated sixth card");
+                if(count==7) Check(m.Target(6,cfg,Native).X==m.Slot(cfg.Zombie,6).X+4,"calibrated seventh card");
+                var bad=points.ToArray();
+                bad[2]-=19;bad[4]+=14;
+                if(count==7) Check(!m.Calibrated(bad,cfg.Zombie,Native),"unsafe seventh card extrapolation rejected");
+            }
+        }
+        var json=new DataContractJsonSerializer(typeof(Settings));
+        using(var stream=new MemoryStream()) {
+            json.WriteObject(stream,cfg);
+            stream.Position=0;
+            var copy=(Settings)json.ReadObject(stream);
+            Check(copy.PlantSix!=null && copy.PlantSeven!=null && copy.ZombieSix!=null && copy.ZombieSeven!=null,"calibration persistence");
+            copy.ResetPoints();
+            Check(copy.PlantSix!=null && copy.PlantSeven!=null && copy.ZombieSix==null && copy.ZombieSeven==null,"reset selected side only");
+        }
+        using(var stream=new MemoryStream(Encoding.UTF8.GetBytes("{\"Game\":\"Lawn.exe\",\"Zombie\":true,\"Keypad\":true,\"ZombiePoints\":[1280,720,686,102,981,102]}"))) {
+            var old=(Settings)json.ReadObject(stream);
+            Check(old.Game=="Lawn.exe" && old.Zombie && old.Keypad && old.Points(6)==null && old.Points(7)==null,"old calibration ignored, settings kept");
+        }
+    }
+    static void ProbeSdl(string dll,params Layout[] layouts){
         Check(Games.Matches(dll,Games.Sdl) && LoadLibraryEx(dll,IntPtr.Zero,0x900)!=IntPtr.Zero,"dll");
         Check(SDL_Init(0x20)!=0,"init");
         var window=SDL_CreateWindow("Private SDL input test",1280,720,8);
@@ -22,58 +125,58 @@ class Probe {
         Check(hwnd!=IntPtr.Zero,"hwnd");
         var ev=Marshal.AllocHGlobal(256);
         try {
-            for (int i=0;i<12;i++){
-                var point=new Layout(0,0,1,1).Slot(i>=6,i%6);
-                Check(Win.SendSlot(hwnd,point,new Point(475,350)),"send");
-                int clicks=0,restores=0;
-                for (int k=0;k<4;k++) while(SDL_PollEvent(ev)!=0){
+            foreach(var layout in layouts) for(int side=0;side<2;side++) {
+                bool zombie=side==1;
+                int count=layout.Count(zombie);
+                var original=new Point(475,350);
+                while(SDL_PollEvent(ev)!=0) {}
+                var digits=Enumerable.Range(0,count).Concat(new[]{4,5,4,5,5}).ToArray();
+                foreach(int digit in digits)
+                    Check(Win.SendSlot(hwnd,layout.Slot(zombie,digit),original),"send");
+                int events=0;
+                for(int k=0;k<4;k++) while(SDL_PollEvent(ev)!=0) {
                     int t=Marshal.ReadInt32(ev);
-                    if(t<0x400 || t>0x402)continue;
+                    if(t<0x400 || t>0x402) continue;
+                    if(events>=4*digits.Length) {
+                        Check(t==0x400,"unexpected SDL button event");
+                        continue;
+                    }
+                    int phase=events%4;
+                    var point=phase==3?original:layout.Slot(zombie,digits[events/4]);
                     float[] xy=new float[2];Marshal.Copy(IntPtr.Add(ev,28),xy,0,2);
-                    if(t==0x400) { if(xy[0]==475 && xy[1]==350 && clicks==2)restores++;continue; }
-                    Check(t==0x401+clicks && xy[0]==point.X && xy[1]==point.Y && Marshal.ReadByte(ev,24)==1,"SDL click mismatch");
-                    clicks++;
+                    Check(t==0x400+(phase==3?0:phase) && xy[0]==point.X && xy[1]==point.Y &&
+                        (phase==0 || phase==3 || Marshal.ReadByte(ev,24)==1),"SDL event sequence at "+events);
+                    events++;
                 }
-                Check(clicks==2 && restores==1,"SDL event sequence");
+                Check(events==4*digits.Length,"missing SDL click or cursor restore: "+events);
+                Console.WriteLine("SDL3 {0} slots, side {1}: all cards and rapid 5/6 selection passed",count,side);
             }
-            Console.WriteLine("12 SDL3 plant/zombie card selections passed");
         } finally { Marshal.FreeHGlobal(ev);SDL_Quit(); }
     }
     [STAThread] static int Main(string[] args) {
         try {
             Check(args.Length<=1,"Usage: Probe.exe [game folder]");
-            using(var sample=new Bitmap(1280,146)) {
-                using(var g=Graphics.FromImage(sample)) {
-                    g.Clear(Color.Black);
-                    using(var brown=new SolidBrush(Color.FromArgb(160,90,60))) g.FillRectangle(brown,197,60,430,84);
-                    using(var purple=new SolidBrush(Color.FromArgb(108,106,147))) g.FillRectangle(purple,666,60,427,84);
-                    for(int i=0;i<6;i++) {
-                        g.FillRectangle(Brushes.Olive,279+59*i,70,48,65);
-                        g.FillRectangle(Brushes.SlateGray,662+59*i,70,48,65);
-                    }
-                }
-                Check(sample.Size==new Size(1280,146),"HUD fixture size");
-                Console.WriteLine("Synthetic HUD layout");
-                foreach(int w in new[]{640,960,1280,1366,1600,1920,2560,3840}){
-                    var size=new Size(w,(int)Math.Round(w*9.0/16));
-                    using (var b=new Bitmap(sample,w,(int)Math.Round(sample.Height*w/1280.0))) {
-                        Layout m;
-                        Check(Layout.Detect(b,size,out m),"HUD detection "+w);
-                        for(int side=0;side<2;side++) for(int i=0;i<6;i++) {
-                            var expected=m.At((side==1?686:303)+59*i,102);
-                            var actual=m.Slot(side==1,i);
-                            Check(Math.Abs(expected.X-actual.X)<=1 && Math.Abs(expected.Y-actual.Y)<=1,"slot mapping");
-                        }
-                        Console.WriteLine("  {0}px window passed",w);
-                    }
-                }
+            Layout six,seven;
+            using(var sample=Fixture(6,6)) {
+                VerifyScales(sample,6,6);
+                six=Verified(sample,Native,6,6,Point.Empty,Native);
+                using(var g=Graphics.FromImage(sample)) g.FillRectangle(Brushes.Black,267,75,358,56);
+                Verified(sample,Native,0,6,Point.Empty,Native);
+                using(var g=Graphics.FromImage(sample)) g.FillRectangle(Brushes.Black,650,75,370,56);
+                Layout ignored;
+                Check(!Layout.Detect(sample,Native,out ignored),"no recognizable slots");
             }
-            Check(!new Layout(0,0,1,1).Calibrated(null,false,new Size(1280,720)),"missing calibration rejected");
+            using(var sample=Fixture(7,7)) {
+                VerifyScales(sample,7,7);
+                seven=Verified(sample,Native,7,7,Point.Empty,Native);
+            }
+            using(var sample=Fixture(6,7)) VerifyScales(sample,6,7);
+            using(var sample=Fixture(7,6)) VerifyScales(sample,7,6);
+            ProbeCalibration(six,seven);
+            Console.WriteLine("Synthetic HUD and calibration checks passed");
             foreach(var shot in Directory.Exists(@"tests\fixtures")?Directory.GetFiles(@"tests\fixtures","*-hud.png"):new string[0]) using(var sample=new Bitmap(shot)) {
-                Layout layout;
-                foreach(int w in new[]{640,960,1280,1366,1600,1920,2560,3840})
-                    using(var bmp=new Bitmap(sample,w,(int)Math.Round(146*w/1280.0)))
-                        Check(Layout.Detect(bmp,new Size(w,(int)Math.Round(w*9.0/16)),out layout),"Local HUD fixture "+w);
+                int count=Path.GetFileName(shot).StartsWith("7-")?7:6;
+                VerifyScales(sample,count,count);
                 Console.WriteLine("Local HUD fixture passed: "+Path.GetFileName(shot));
             }
             if(args.Length==1) {
@@ -81,7 +184,7 @@ class Probe {
                 Check(Games.Valid(game),"release game hashes");
                 Check(Games.Find(game).Contains(game,StringComparer.OrdinalIgnoreCase),"local game discovery");
                 Check(!Games.Valid(Path.Combine(dir,"SDL3.dll")),"invalid game rejection");
-                ProbeSdl(Path.Combine(dir,"SDL3.dll"));
+                ProbeSdl(Path.Combine(dir,"SDL3.dll"),six,seven);
             }
             return 0;
         } catch(Exception ex) { Console.Error.WriteLine(ex);return 1; }
