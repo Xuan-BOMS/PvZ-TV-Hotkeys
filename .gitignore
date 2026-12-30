@@ -1,0 +1,9 @@
+/build/
+/release/
+/tests/fixtures/
+*.user
+*.suo
+.vs/
+config.json
+*.pdb
+*.log
