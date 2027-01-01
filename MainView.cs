@@ -6,7 +6,16 @@ using System.Windows.Forms;
 namespace TVHotkeys {
     sealed partial class MainForm {
         readonly Panel canvas=new Panel {BackColor=Color.White};
-        readonly Panel settings=new Panel(), help=new Panel();
+        readonly Panel settings=new Panel(), help=new Panel(), bindings=new Panel();
+        readonly ActionButton keysTab=new ActionButton("键位",Face.Tab);
+        readonly ActionButton[] keyButtons=new ActionButton[Bindings.Count];
+        readonly ActionButton resetKeys=new ActionButton("恢复默认键位",Face.Default);
+        readonly ActionButton guideSlots=new ActionButton("",Face.Key);
+        readonly ActionButton guideSide=new ActionButton("",Face.Key);
+        readonly ActionButton guidePause=new ActionButton("",Face.Key);
+        readonly Label keyHint=new Label {TextAlign=ContentAlignment.MiddleLeft,ForeColor=Theme.Sub,UseMnemonic=false};
+        readonly Label calibrationGuide=new Label {TextAlign=ContentAlignment.MiddleLeft,ForeColor=Theme.Sub,UseMnemonic=false};
+        int editing=-1;
         readonly ActionButton mainTab=new ActionButton("设置",Face.Tab);
         readonly ActionButton guideTab=new ActionButton("使用说明",Face.Tab);
         readonly ActionButton state=new ActionButton("未启用",Face.Badge);
@@ -55,9 +64,12 @@ namespace TVHotkeys {
             Add(canvas,state,401,26,95,31,-13);
             Rule(canvas,112);
             Add(canvas,mainTab,28,73,48,40,-15);
-            Add(canvas,guideTab,98,73,76,40,-15);
+            Add(canvas,keysTab,98,73,48,40,-15);
+            Add(canvas,guideTab,168,73,76,40,-15);
             Add(canvas,settings,0,114,PageWidth,PageHeight-114);
             Add(canvas,help,0,114,PageWidth,PageHeight-114);
+            Add(canvas,bindings,0,114,PageWidth,PageHeight-114);
+            BuildBindings();
             Caption(settings,"游戏程序",28,16,180,32,-14,Theme.Ink);
             Add(settings,find,395,14,104,36,14);
             Add(settings,path,28,54,365,42,14);
@@ -71,15 +83,15 @@ namespace TVHotkeys {
             Add(settings,calibrate,28,262,152,42,14);
             Add(settings,arm,191,262,305,42,-15);
             Caption(help,"选好游戏程序和阵营，点击「启用快捷键」后切回对战。",28,13,472,34,15,Theme.Ink);
-            KeyRow(57,"1 – 7","从左到右选卡，有第七张时可按 7。左键放置。");
-            KeyRow(100,"F7","在助手或对战中切换阵营。");
-            KeyRow(143,"F8","暂停或恢复快捷键。");
+            KeyRow(57,guideSlots,"按位置选卡，鼠标左键放置。");
+            KeyRow(100,guideSide,"切换阵营，游戏菜单中也可用。");
+            KeyRow(143,guidePause,"在游戏中暂停或恢复选卡。");
             Rule(help,194);
             Caption(help,"选卡有偏移？",28,204,465,29,-14,Theme.Ink);
-            Caption(help,"在「卡槽校准」中选择「开始校准」。\r\n鼠标移到第一张卡中心按 1，再移到第六张卡中心按 6。",28,234,466,47,14,Theme.Sub);
+            Add(help,calibrationGuide,28,234,466,47,14);
             Caption(help,"最小化后可从托盘打开。关闭窗口会退出助手。",28,281,466,31,13,Theme.Sub);
-            mainTab.Click+=(s,e)=>ShowPage(false);
-            guideTab.Click+=(s,e)=>ShowPage(true);
+            mainTab.Click+=(s,e)=>ShowPage(settings);
+            guideTab.Click+=(s,e)=>ShowPage(help);
             path.Click+=(s,e)=>ChoosePath();
             find.Click+=(s,e)=>Scan();
             choose.Click+=(s,e)=>Browse();
@@ -93,12 +105,12 @@ namespace TVHotkeys {
                 if(calibrating!=0) CancelCalibration();
                 else calibrateMenu.Show(calibrate,new Point(0,calibrate.Height));
             };
-            ShowPage(false);
+            ShowPage(settings);
             using(var g=CreateGraphics()) ScaleView(g.DpiX/96f,Screen.FromControl(this).WorkingArea.Size);
         }
-        void KeyRow(int y,string key,string text) {
-            Add(help,new ActionButton(key,Face.Key),28,y,72,33,-14);
-            Caption(help,text,115,y,382,33,14,Theme.Ink);
+        void KeyRow(int y,ActionButton key,string text) {
+            Add(help,key,28,y,182,33,-13);
+            Caption(help,text,226,y,270,33,14,Theme.Ink);
         }
         internal void ScaleView(float scale,Size area) {
             SuspendLayout();
@@ -117,6 +129,7 @@ namespace TVHotkeys {
                     type<0?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
                 c.Font=fonts[type];
             }
+            FitKeys();
             canvas.Size=new Size(Px(PageWidth),Px(PageHeight));
             var frame=SizeFromClientSize(Size.Empty);
             int w=area.Width-frame.Width, h=area.Height-frame.Height;
@@ -133,11 +146,97 @@ namespace TVHotkeys {
             if(m.Msg==0x02e0 && unit>0 && !exiting)
                 ScaleView((m.WParam.ToInt64() & 65535)/96f,Screen.FromControl(this).WorkingArea.Size);
         }
-        void ShowPage(bool guide) {
-            settings.Visible=mainTab.Selected=!guide;
-            help.Visible=guideTab.Selected=guide;
+        void ShowPage(Panel page) {
+            EndCapture();
+            settings.Visible=mainTab.Selected=page==settings;
+            help.Visible=guideTab.Selected=page==help;
+            bindings.Visible=keysTab.Selected=page==bindings;
             mainTab.Invalidate();
             guideTab.Invalidate();
+            keysTab.Invalidate();
+        }
+        void BuildBindings() {
+            keysTab.Click+=(s,e)=>ShowPage(bindings);
+            for(int i=0;i<Bindings.Count;i++) {
+                int action=i,x=28+160*(i%3),y=11+76*(i/3);
+                Caption(bindings,Bindings.Title(i),x+2,y,144,28,-13,Theme.Ink);
+                var button=new ActionButton("",Face.Choice);
+                keyButtons[i]=button;
+                Add(bindings,button,x,y+30,148,38,-14);
+                button.Click+=(s,e)=> {
+                    int next=editing==action?-1:action;
+                    EndCapture();
+                    if(next<0) return;
+                    editing=next;
+                    button.Selected=true;
+                    button.Text="请按键…";
+                    keyHint.Text="按下新键或组合键，再点一次取消。";
+                };
+            }
+            Rule(bindings,245);
+            Add(bindings,keyHint,28,257,305,52,13);
+            Add(bindings,resetKeys,348,262,148,42,14);
+            resetKeys.Click+=(s,e)=> {
+                cfg.Hotkeys=Bindings.Defaults();
+                Save();
+                EndCapture();
+                RefreshStatus();
+                keyHint.Text=stored?"已恢复默认键位。":"无法保存，改动仅本次有效。";
+            };
+            Deactivate+=(s,e)=>{ if(editing>=0) EndCapture(); };
+        }
+        void FitKeys() {
+            if(unit==0) return;
+            foreach(var key in keyButtons) FitKey(key);
+            FitKey(guidePause);
+            FitKey(guideSide);
+        }
+        void FitKey(ActionButton button) {
+            for(int type=typography[button];type<=-8;type++) {
+                if(!fonts.ContainsKey(type))
+                    fonts[type]=new Font("Microsoft YaHei UI",-type*unit,FontStyle.Bold,GraphicsUnit.Pixel);
+                button.Font=fonts[type];
+                int needed=TextRenderer.MeasureText(button.Text,button.Font,Size.Empty,TextFormatFlags.NoPadding).Width;
+                if(needed<=button.Width-Px(12)) break;
+            }
+        }
+        void EndCapture() {
+            editing=-1;
+            for(int i=0;i<keyButtons.Length;i++) {
+                var button=keyButtons[i];
+                button.Selected=false;
+                button.Text=cfg.KeyName(i);
+                button.AccessibleName=Bindings.Title(i)+" "+button.Text;
+                button.Invalidate();
+            }
+            keyHint.Text="点击键位再按新键。重复键位会互换。";
+            bool defaults=true;
+            for(int i=0;i<7;i++) defaults &= cfg.Hotkeys[i]==(int)Keys.D1+i;
+            guideSlots.Text=defaults?"1 – 7":"见「键位」";
+            guideSide.Text=cfg.KeyName(Bindings.Side);
+            guidePause.Text=cfg.KeyName(Bindings.Pause);
+            FitKeys();
+            calibrationGuide.Text="开始校准后，移到第一张卡中心按 "+cfg.KeyName(0)+"。\r\n再移到第六张卡中心按 "+cfg.KeyName(5)+"。";
+            if(calibrating>0) {
+                note=CalibrationText(calibrating==1?0:5,false);
+                RefreshStatus();
+            }
+        }
+        void CaptureBinding(Keys data) {
+            if(!Bindings.Allowed(data)) {
+                keyHint.Text="请按普通键，可搭配 Ctrl、Alt 或 Shift。";
+                return;
+            }
+            int index=editing,other=Array.IndexOf(cfg.Hotkeys,(int)data);
+            bool swap=other>=0 && other!=index;
+            if(swap) cfg.Hotkeys[other]=cfg.Hotkeys[index];
+            cfg.Hotkeys[index]=(int)data;
+            Save();
+            EndCapture();
+            keyHint.Text=!stored?"无法保存，改动仅本次有效。":
+                swap?"已互换「"+Bindings.Title(index)+"」和「"+Bindings.Title(other)+"」。":
+                "已保存「"+Bindings.Title(index)+"」的键位。";
+            RefreshStatus();
         }
         void ChoosePath() {
             if(paths.Count<2) {Browse();return;}
@@ -163,7 +262,7 @@ namespace TVHotkeys {
             find.Enabled=choose.Enabled=path.Enabled=!loading;
             find.Text=loading?"查找中…":"自动查找";
             state.Selected=armed;
-            state.Text=armed?"已启用":keyboard.Attached?"已暂停":"未启用";
+            state.Text=armed?"已启用":everEnabled?"已暂停":"未启用";
             arm.Symbol=armed?"pause":"play";
             arm.Text=armed?"暂停快捷键":"启用快捷键";
             plant.Selected=!cfg.Zombie;
@@ -176,7 +275,7 @@ namespace TVHotkeys {
             calibrate.Text=calibrating>0?"取消校准":"卡槽校准";
             status.Text=!stored?"设置仅本次有效，无法保存。":note??"";
             status.Visible=status.Text.Length>0;
-            tray.Text="PvZ TV Hotkeys · "+(armed?(cfg.Zombie?"僵尸":"植物"):state.Text);
+            tray.Text="PvZ TV Hotkeys · "+(cfg.Zombie?"僵尸":"植物")+" · "+state.Text;
             foreach(var b in new[]{plant,zombie,keypad,arm,state,path}) b.Invalidate();
         }
         void DisposeView() {
@@ -184,6 +283,51 @@ namespace TVHotkeys {
             calibrateMenu.Dispose();
             tips.Dispose();
             foreach(var f in fonts.Values) f.Dispose();
+        }
+    }
+
+    sealed class SideTip : Form {
+        readonly Timer dismiss=new Timer {Interval=1100};
+        bool zombie;
+        internal SideTip() {
+            FormBorderStyle=FormBorderStyle.None;
+            StartPosition=FormStartPosition.Manual;
+            AutoScaleMode=AutoScaleMode.None;
+            ShowInTaskbar=false;
+            TopMost=true;
+            DoubleBuffered=true;
+            Opacity=.94;
+            dismiss.Tick+=(s,e)=>{ dismiss.Stop();Hide(); };
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams {
+            get {
+                var cp=base.CreateParams;
+                cp.ExStyle|=0x08000000|0x80000|0x80|0x20; // No activation, layered, tool window, click-through.
+                return cp;
+            }
+        }
+        internal void Flash(Rectangle game,bool second) {
+            zombie=second;
+            int h=Math.Max(34,Math.Min(76,game.Height/17));
+            Bounds=new Rectangle(game.Left+game.Width/2-2*h,game.Bottom-2*h,4*h,h);
+            Invalidate();
+            if(!Visible) Show();
+            dismiss.Stop();
+            dismiss.Start();
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            g.Clear(zombie?Theme.Violet:Theme.Pine);
+            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            Theme.Symbol(g,zombie?"zombie":"plant",Height*.43f,Height*.25f,Height*.5f,Color.White);
+            using(var f=new Font("Microsoft YaHei UI",Height*.36f,FontStyle.Bold,GraphicsUnit.Pixel))
+                TextRenderer.DrawText(g,zombie?"僵尸阵营":"植物阵营",f,new Rectangle(Height,0,Width-Height,Height),
+                    Color.White,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+        }
+        protected override void Dispose(bool disposing) {
+            if(disposing) dismiss.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

@@ -8,7 +8,7 @@ try {
     if($LASTEXITCODE){throw 'Icon generator build failed'}
     & .\build\MakeIcon.exe build\hotkeys.ico
     if($LASTEXITCODE){throw 'Icon build failed'}
-    & $compiler @common /target:winexe /win32manifest:app.manifest /win32icon:build\hotkeys.ico /out:build\PvZTVHotkeys.exe /r:System.Runtime.Serialization.dll /resource:NOTICE.txt,NOTICE.txt /resource:LICENSE,LICENSE Metadata.cs Core.cs App.cs MainView.cs Theme.cs
+    & $compiler @common /target:winexe /win32manifest:app.manifest /win32icon:build\hotkeys.ico /out:build\PvZTVHotkeys.exe /r:System.Runtime.Serialization.dll /resource:NOTICE.txt,NOTICE.txt /resource:LICENSE,LICENSE Metadata.cs Core.cs Hotkeys.cs App.cs MainView.cs Theme.cs
     if($LASTEXITCODE){throw 'App build failed'}
     Get-Item -LiteralPath 'build\PvZTVHotkeys.exe' | Select-Object Name,Length
 } finally {Pop-Location}

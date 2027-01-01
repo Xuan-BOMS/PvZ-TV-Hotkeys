@@ -28,8 +28,9 @@ namespace TVHotkeys {
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer { Interval=125 };
         readonly Keyboard keyboard;
-        bool armed, loading, exiting, ready;
-        int pid, calibrating, firstCount;
+        bool armed, everEnabled, loading, exiting, ready;
+        readonly SideTip sideTip=new SideTip();
+        int pid, otherPid, calibrating, firstCount;
         Point first;
         Size firstSize;
         IntPtr gameWindow, firstWindow;
@@ -41,7 +42,7 @@ namespace TVHotkeys {
             cfg=settings??Settings.Load();
             saveSettings=persist??cfg.Save;
             BuildView();
-            keyboard=new Keyboard(OnKey);
+            keyboard=new Keyboard(Interested,OnKey);
             tray=new NotifyIcon { Icon=Icon,Text=Text,Visible=true };
             var menu=new ContextMenuStrip();
             menu.Items.Add("打开设置",null,(s,e)=>Open());
@@ -58,6 +59,7 @@ namespace TVHotkeys {
             if(disposing && !exiting) {
                 exiting=true;
                 timer.Dispose();
+                sideTip.Dispose();
                 keyboard.Dispose();
                 tray.ContextMenuStrip.Dispose();
                 tray.Dispose();
@@ -65,7 +67,7 @@ namespace TVHotkeys {
             }
             base.Dispose(disposing);
         }
-        void Open() { ShowPage(false);Show();WindowState=FormWindowState.Normal;Activate(); }
+        void Open() { ShowPage(settings);Show();WindowState=FormWindowState.Normal;Activate(); }
         void Save() { stored=saveSettings(); }
         async void Scan() {
             if(loading || exiting) return;
@@ -82,7 +84,13 @@ namespace TVHotkeys {
                 if(!Games.Same(cfg.Game,next)) Pick(next);
                 if(calibrating==0) note=null;
             } catch(Exception) { note="查找失败，请浏览选择 Lawn.exe。"; }
-            finally { loading=false;if(!exiting)RefreshStatus(); }
+            finally {
+                loading=false;
+                if(!exiting) {
+                    if(cfg.Game!=null) { timer.Start();Sample(); }
+                    RefreshStatus();
+                }
+            }
         }
         void Browse() {
             using(var dlg=new OpenFileDialog { Filter="游戏主程序 (Lawn.exe)|Lawn.exe",CheckFileExists=true }) {
@@ -97,8 +105,10 @@ namespace TVHotkeys {
         }
         void Pick(string file) {
             cfg.Game=file;
-            if(file==null) armed=false;
-            pid=0;gameWindow=IntPtr.Zero;ready=false;
+            if(file==null) { armed=false;timer.Stop(); }
+            else timer.Start();
+            keyboard.Detach();
+            pid=otherPid=0;gameWindow=IntPtr.Zero;ready=false;
             Save();
             CancelCalibration();
         }
@@ -108,9 +118,9 @@ namespace TVHotkeys {
             if(armed) {
                 armed=false;calibrating=0;ready=false;
                 note=null;
-            } else if(keyboard.Attach()) {
-                armed=true;note=null;timer.Start();Sample();
-            } else note="Windows 未能启用键盘监听。请重开助手。";
+            } else {
+                armed=everEnabled=true;note=null;timer.Start();Sample();
+            }
             RefreshStatus();
         }
         bool Active() {
@@ -126,17 +136,30 @@ namespace TVHotkeys {
             int owner;
             Win.GetWindowThreadProcessId(foreground,out owner);
             if(owner!=pid || foreground!=gameWindow) {
-                ready=false;pid=0;gameWindow=IntPtr.Zero;
-                if(owner<=0) return;
+                if(gameWindow!=IntPtr.Zero) {
+                    keyboard.Detach();
+                    sideTip.Hide();
+                    ready=false;pid=0;gameWindow=IntPtr.Zero;
+                }
+                if(owner<=0 || (owner==otherPid && Stopwatch.GetTimestamp()-lastCheck<Stopwatch.Frequency)) return;
+                otherPid=owner;
+                lastCheck=Stopwatch.GetTimestamp();
                 try {
                     using(var p=Process.GetProcessById(owner)) {
                         if(!Games.Same(p.ProcessName,"Lawn") || !Games.Same(Games.ProcessFile(p),cfg.Game) || !Games.Valid(cfg.Game)) return;
                     }
+                    if(Win.GetForegroundWindow()!=foreground) { otherPid=0;return; }
+                    if(!keyboard.Attach()) {
+                        armed=false;calibrating=0;
+                        note="键盘监听失败，请重开助手。";RefreshStatus();return;
+                    }
+                    otherPid=0;
                     pid=owner;
                     gameWindow=foreground;
                 } catch(Exception) { return; }
             }
-            try {
+            ready=false;
+            if(armed) try {
                 Rectangle bounds;
                 Layout layout;
                 ready=Win.Bounds(gameWindow,out bounds) && Win.ReadHud(bounds,out layout);
@@ -145,37 +168,57 @@ namespace TVHotkeys {
         }
 
         protected override bool ProcessCmdKey(ref Message msg,Keys keyData) {
-            if(keyData==Keys.F7) {
-                if((msg.LParam.ToInt64() & (1L<<30))==0) SelectSide(!cfg.Zombie);
+            if(Win.WindowsKey()) return base.ProcessCmdKey(ref msg,keyData);
+            bool repeat=(msg.LParam.ToInt64() & (1L<<30))!=0;
+            if(editing>=0) {
+                if(!repeat) CaptureBinding(keyData);
+                return true;
+            }
+            if((int)keyData==cfg.Hotkeys[Bindings.Side]) {
+                if(!repeat) SelectSide(!cfg.Zombie);
                 return true;
             }
             return base.ProcessCmdKey(ref msg,keyData);
         }
-        bool OnKey(int key,bool firstDown) {
-            if(!Active() || Win.Busy() || loading) return false;
-            if(key==(int)Keys.F8 && (ready || armed)) {
-                if(firstDown) BeginInvoke(new Action(Toggle));
-                return true;
-            }
-            if(!armed) return false;
-            if(key==(int)Keys.F7 && (ready || calibrating>0)) {
-                if(firstDown) BeginInvoke(new Action(()=> { if(Active()) SelectSide(!cfg.Zombie); }));
-                return true;
-            }
-            if(!ready && calibrating==0) return false;
-            int digit=key-(int)Keys.D1;
-            if(cfg.Keypad && key>=(int)Keys.NumPad1 && key<=(int)Keys.NumPad7) digit=key-(int)Keys.NumPad1;
-            if(digit<0 || digit>6) return false;
-            if(calibrating>0 && digit!=(calibrating==1?0:5)) return true;
-            if(firstDown) BeginInvoke(new Action(()=>HandleSlot(digit)));
+        bool Interested(int key) {
+            if(cfg.Keypad && key>=(int)Keys.NumPad1 && key<=(int)Keys.NumPad7) return true;
+            foreach(int binding in cfg.Hotkeys) if((binding & 255)==key) return true;
+            return false;
+        }
+        bool OnKey(int key) {
+            if(loading || exiting || !Active() || Win.WindowsKey()) return false;
+            int action=cfg.ActionFor((Keys)key|Win.Modifiers());
+            if(action<0 || (action<Bindings.Side && Win.Busy())) return false;
+            return RouteGameKey(action);
+        }
+        bool RouteGameKey(int action) {
+            if(!AcceptsGameAction(action)) return false;
+            if(action<Bindings.Side && calibrating>0 && action!=(calibrating==1?0:5)) return true;
+            var target=gameWindow;
+            BeginInvoke(new Action(()=>{
+                if(!exiting && !loading && gameWindow==target && Active()) RunGameAction(action);
+            }));
             return true;
+        }
+        bool AcceptsGameAction(int action) {
+            if(action==Bindings.Side) return true;
+            if(action==Bindings.Pause) return everEnabled;
+            return action>=0 && action<Bindings.Side && armed && (ready || calibrating>0);
+        }
+        void RunGameAction(int action) {
+            if(action==Bindings.Side) {
+                SelectSide(!cfg.Zombie);
+                Rectangle area;
+                if(Win.Bounds(gameWindow,out area)) sideTip.Flash(area,cfg.Zombie);
+            } else if(action==Bindings.Pause) Toggle();
+            else HandleSlot(action);
         }
         void HandleSlot(int digit) {
             if(!armed || !Active()) return;
             try {
                 Rectangle live;
                 Layout map;
-                if(!Win.Bounds(gameWindow,out live) || !Win.ReadHud(live,out map) || map.Count(cfg.Zombie)==0) {
+                if(!Win.Bounds(gameWindow,out live) || !Win.ReadHud(live,out map,cfg.Zombie)) {
                     if(calibrating>0) CalibrationHint("未识别到本方卡栏，请回到对战画面后重试。");
                     return;
                 }
@@ -197,8 +240,11 @@ namespace TVHotkeys {
             if(!armed) Toggle();
             if(!armed) return;
             calibrating=1;
-            note="鼠标移到本方第 1 张卡片中心，按 1。";
+            note=CalibrationText(0,false);
             RefreshStatus();
+        }
+        string CalibrationText(int digit,bool retry) {
+            return "移到本方第 "+(digit+1)+" 张卡中心，"+(retry?"再按 ":"按 ")+cfg.KeyName(digit)+"。";
         }
         void CalibrationHint(string message) {
             note=message;
@@ -214,13 +260,12 @@ namespace TVHotkeys {
                 return;
             }
             if(!map.NearSlot(cfg.Zombie,digit,p)) {
-                CalibrationHint(digit==0?"请将鼠标移到本方第 1 张卡中心，再按 1。":
-                    "请将鼠标移到本方第 6 张卡中心，再按 6。");
+                CalibrationHint(CalibrationText(digit,true));
                 return;
             }
             if(calibrating==1) {
                 first=p;firstSize=size;firstWindow=gameWindow;firstCount=count;calibrating=2;
-                CalibrationHint("鼠标移到本方第 6 张卡片中心，按 6。");
+                CalibrationHint(CalibrationText(5,false));
                 return;
             }
             int[] points={size.Width,size.Height,first.X,first.Y,p.X,p.Y};
@@ -242,12 +287,13 @@ namespace TVHotkeys {
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h,int code,IntPtr wp,IntPtr lp);
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
-        readonly Func<int,bool,bool> onKey;
+        readonly Func<int,bool> interested,onKey;
         readonly Hook callback;
         readonly bool[] down=new bool[256], eaten=new bool[256];
         IntPtr hook;
-        internal Keyboard(Func<int,bool,bool> handler) { onKey=handler;callback=OnEvent; }
-        internal bool Attached { get {return hook!=IntPtr.Zero;} }
+        internal Keyboard(Func<int,bool> filter,Func<int,bool> handler) {
+            interested=filter;onKey=handler;callback=OnEvent;
+        }
         internal bool Attach() {
             if(hook==IntPtr.Zero) hook=SetWindowsHookEx(13,callback,GetModuleHandle(null),0);
             return hook!=IntPtr.Zero;
@@ -255,22 +301,28 @@ namespace TVHotkeys {
         IntPtr OnEvent(int code,IntPtr wp,IntPtr lp) {
             if(code==0 && (Marshal.ReadInt32(lp,8)&0x10)==0) {
                 int k=Marshal.ReadInt32(lp), message=wp.ToInt32();
-                if((k>=(int)Keys.D1 && k<=(int)Keys.D7) || (k>=(int)Keys.NumPad1 && k<=(int)Keys.NumPad7) || k==(int)Keys.F7 || k==(int)Keys.F8) {
-                    if(message==0x101 || message==0x105) {
-                        down[k]=false;
-                        if(eaten[k]) { eaten[k]=false;return (IntPtr)1; }
-                    } else if(message==0x100 || message==0x104) {
-                        bool first=!down[k];
-                        down[k]=true;
-                        if(first) eaten[k]=onKey(k,true);
-                        if(eaten[k]) return (IntPtr)1;
-                    }
-                }
+                if(k>=0 && k<down.Length && (down[k] || interested(k)) && Consume(k,message)) return (IntPtr)1;
             }
             return CallNextHookEx(hook,code,wp,lp);
         }
-        public void Dispose() {
-            if(hook!=IntPtr.Zero) { UnhookWindowsHookEx(hook);hook=IntPtr.Zero; }
+        internal bool Consume(int k,int message) {
+            if(message==0x101 || message==0x105) {
+                bool handled=eaten[k];
+                down[k]=eaten[k]=false;
+                return handled;
+            }
+            if(message!=0x100 && message!=0x104) return false;
+            if(!down[k]) {
+                down[k]=true;
+                eaten[k]=onKey(k);
+            }
+            return eaten[k];
         }
+        internal void Detach() {
+            if(hook!=IntPtr.Zero) { UnhookWindowsHookEx(hook);hook=IntPtr.Zero; }
+            Array.Clear(down,0,down.Length);
+            Array.Clear(eaten,0,eaten.Length);
+        }
+        public void Dispose() { Detach(); }
     }
 }

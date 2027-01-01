@@ -92,7 +92,7 @@ namespace TVHotkeys.Setup {
         internal static void Register(string folder,string uninstall) {
             using(var key=Registry.CurrentUser.CreateSubKey(Id)) {
                 key.SetValue("DisplayName",Product,RegistryValueKind.String);
-                key.SetValue("DisplayVersion","0.2.1",RegistryValueKind.String);
+                key.SetValue("DisplayVersion","0.3.0",RegistryValueKind.String);
                 key.SetValue("DisplayIcon",Path.Combine(folder,AppName),RegistryValueKind.String);
                 key.SetValue("Publisher","PvZ TV Hotkeys",RegistryValueKind.String);
                 key.SetValue("InstallLocation",folder,RegistryValueKind.String);

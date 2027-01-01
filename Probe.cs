@@ -6,6 +6,7 @@ using System.Text;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using TVHotkeys;
 class Probe {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr LoadLibraryEx(string file,IntPtr reserved,uint flags);
@@ -35,8 +36,9 @@ class Probe {
                 }
                 for(int i=0;i<count;i++) {
                     int step=Step(count),x=First(zombie,count)+i*step;
-                    g.FillRectangle(Brushes.DarkSlateGray,x-step/2+5,68,step-9,68);
-                    g.FillRectangle(zombie?Brushes.MediumSlateBlue:Brushes.OliveDrab,x-step/2+7,72,step-13,60);
+                    const int width=50;
+                    g.FillRectangle(Brushes.DarkSlateGray,x-width/2,68,width,68);
+                    g.FillRectangle(zombie?Brushes.MediumSlateBlue:Brushes.OliveDrab,x-width/2+3,72,width-6,60);
                     if(i%2==1) g.FillEllipse(Brushes.DarkOliveGreen,x-13,78,26,39);
                 }
             }
@@ -116,6 +118,61 @@ class Probe {
             Check(old.Game=="Lawn.exe" && old.Zombie && old.Keypad && old.Points(6)==null && old.Points(7)==null,"old calibration ignored, settings kept");
         }
     }
+    static void ProbeBindings() {
+        var cfg=new Settings();
+        Check(cfg.ActionFor(Keys.F7)==Bindings.Side && cfg.ActionFor(Keys.F8)==Bindings.Pause,"default game shortcuts");
+        Check(cfg.ActionFor(Keys.NumPad6)<0 && cfg.ActionFor(Keys.Control|Keys.D6)<0,"unbound key");
+        cfg.Keypad=true;
+        Check(cfg.ActionFor(Keys.NumPad7)==6,"numpad alias");
+        cfg.Hotkeys[Bindings.Pause]=(int)Keys.NumPad7;
+        cfg.Hotkeys[Bindings.Side]=(int)(Keys.Alt|Keys.S);
+        cfg.Hotkeys[6]=(int)(Keys.Control|Keys.Shift|Keys.J);
+        Check(cfg.ActionFor(Keys.NumPad7)==Bindings.Pause && cfg.ActionFor(Keys.D7)<0,"explicit binding wins");
+        Check(cfg.ActionFor(Keys.S)<0 && cfg.ActionFor(Keys.Alt|Keys.S)==Bindings.Side,"exact modifiers");
+        Check(!Bindings.Allowed(Keys.ControlKey) && !Bindings.Allowed(Keys.Alt|Keys.Tab) &&
+            Bindings.Allowed(Keys.Space) && Bindings.Allowed(Keys.OemPeriod) && Bindings.Allowed(Keys.F12),"valid combinations");
+        var json=new DataContractJsonSerializer(typeof(Settings));
+        using(var stream=new MemoryStream()) {
+            json.WriteObject(stream,cfg);
+            stream.Position=0;
+            var copy=(Settings)json.ReadObject(stream);
+            Check(copy.Hotkeys.SequenceEqual(cfg.Hotkeys) && copy.ActionFor(Keys.Control|Keys.Shift|Keys.J)==6,"keybinding persistence");
+        }
+        foreach(string data in new[]{"{}","{\"Hotkeys\":null}","{\"Hotkeys\":[2]}","{\"Hotkeys\":[65,65,67,68,69,70,71,72,73]}"}){
+            using(var stream=new MemoryStream(Encoding.UTF8.GetBytes(data))) {
+                var copy=(Settings)json.ReadObject(stream);
+                Check(copy.Hotkeys.SequenceEqual(Bindings.Defaults()),"old or invalid settings use defaults");
+            }
+        }
+        Console.WriteLine("Shortcut routing, numpad aliases and settings migration passed");
+    }
+    static void ProbeCoveredSlots(Bitmap source,int count) {
+        for(int i=4;i<count;i++) using(var sample=(Bitmap)source.Clone()) {
+            int x=First(true,count)+Step(count)*i;
+            using(var g=Graphics.FromImage(sample)) {
+                g.FillRectangle(Brushes.Black,x-36,55,72,91);
+                g.DrawRectangle(Pens.Cyan,x-33,58,66,85);
+            }
+            foreach(int w in new[]{640,960,1280,1920}) {
+                var size=new Size(w,(int)Math.Round(w*9.0/16));
+                using(var b=new Bitmap(sample,w,(int)Math.Ceiling(146*w/1280.0))) {
+                    Layout map;
+                    Check(Layout.HasHud(b,size),"covered HUD frame");
+                    Check(Layout.Detect(b,size,out map,true) && map.Count(true)==count,
+                        "zombie selection overlay, slot "+(i+1)+", count "+count+", width "+w);
+                    var target=map.Target(i,new Settings {Zombie=true},size);
+                    Check(Math.Abs(target.X-x*w/1280.0)<=1 && Math.Abs(target.Y-102*w/1280.0)<=1,
+                        "covered zombie target");
+                }
+            }
+        }
+        using(var blank=(Bitmap)source.Clone()) {
+            using(var g=Graphics.FromImage(blank))
+            using(var fill=new SolidBrush(Color.FromArgb(68,69,104))) g.FillRectangle(fill,650,70,369,65);
+            Layout map;
+            Check(!Layout.Detect(blank,Native,out map,true),"blank zombie panel rejected");
+        }
+    }
     static void ProbeSdl(string dll,params Layout[] layouts){
         Check(Games.Matches(dll,Games.Sdl) && LoadLibraryEx(dll,IntPtr.Zero,0x900)!=IntPtr.Zero,"dll");
         Check(SDL_Init(0x20)!=0,"init");
@@ -130,7 +187,8 @@ class Probe {
                 int count=layout.Count(zombie);
                 var original=new Point(475,350);
                 while(SDL_PollEvent(ev)!=0) {}
-                var digits=Enumerable.Range(0,count).Concat(new[]{4,5,4,5,5}).ToArray();
+                var rapid=count==6?new[]{4,5,4,5,5}:new[]{4,5,6,5,4,6,6};
+                var digits=Enumerable.Range(0,count).Concat(rapid).ToArray();
                 foreach(int digit in digits)
                     Check(Win.SendSlot(hwnd,layout.Slot(zombie,digit),original),"send");
                 int events=0;
@@ -149,16 +207,18 @@ class Probe {
                     events++;
                 }
                 Check(events==4*digits.Length,"missing SDL click or cursor restore: "+events);
-                Console.WriteLine("SDL3 {0} slots, side {1}: all cards and rapid 5/6 selection passed",count,side);
+                Console.WriteLine("SDL3 {0} slots, side {1}: all cards and rapid end-slot selection passed",count,side);
             }
         } finally { Marshal.FreeHGlobal(ev);SDL_Quit(); }
     }
     [STAThread] static int Main(string[] args) {
         try {
             Check(args.Length<=1,"Usage: Probe.exe [game folder]");
+            ProbeBindings();
             Layout six,seven;
             using(var sample=Fixture(6,6)) {
                 VerifyScales(sample,6,6);
+                ProbeCoveredSlots(sample,6);
                 six=Verified(sample,Native,6,6,Point.Empty,Native);
                 using(var g=Graphics.FromImage(sample)) g.FillRectangle(Brushes.Black,267,75,358,56);
                 Verified(sample,Native,0,6,Point.Empty,Native);
@@ -168,6 +228,7 @@ class Probe {
             }
             using(var sample=Fixture(7,7)) {
                 VerifyScales(sample,7,7);
+                ProbeCoveredSlots(sample,7);
                 seven=Verified(sample,Native,7,7,Point.Empty,Native);
             }
             using(var sample=Fixture(6,7)) VerifyScales(sample,6,7);
@@ -177,6 +238,7 @@ class Probe {
             foreach(var shot in Directory.Exists(@"tests\fixtures")?Directory.GetFiles(@"tests\fixtures","*-hud.png"):new string[0]) using(var sample=new Bitmap(shot)) {
                 int count=Path.GetFileName(shot).StartsWith("7-")?7:6;
                 VerifyScales(sample,count,count);
+                ProbeCoveredSlots(sample,count);
                 Console.WriteLine("Local HUD fixture passed: "+Path.GetFileName(shot));
             }
             if(args.Length==1) {

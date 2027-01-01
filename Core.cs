@@ -100,6 +100,12 @@ namespace TVHotkeys {
         [DataMember] public string Game=null;
         [DataMember] public bool Zombie=false;
         [DataMember] public bool Keypad=false;
+        [DataMember] public int[] Hotkeys=Bindings.Defaults();
+        [OnDeserialized] void LoadBindings(StreamingContext context) {
+            if(!Bindings.Valid(Hotkeys)) Hotkeys=Bindings.Defaults();
+        }
+        internal int ActionFor(Keys data) { return Bindings.Match(Hotkeys,Keypad,data); }
+        internal string KeyName(int action) { return Bindings.Name(Hotkeys[action]); }
         [DataMember(EmitDefaultValue=false)] public int[] PlantSix, PlantSeven, ZombieSix, ZombieSeven;
         internal int[] Points(int count) {
             if(count==6) return Zombie?ZombieSix:PlantSix;
@@ -182,12 +188,12 @@ namespace TVHotkeys {
                 if(Near(bit,At(1088,y),true)) right++;
             }
             if(left<3 || right<3) return false;
-            for(int i=0;i<6;i++) {
-                int a=304+59*i,b=688+59*i;
+            for(int i=0;i<12;i++) {
+                int a=288+29*i,b=672+29*i;
                 if(Near(bit,At(a,64),false) && Near(bit,At(a,140),false)) railsA++;
                 if(Near(bit,At(b,64),true) && Near(bit,At(b,140),true)) railsB++;
             }
-            return railsA>=3 && railsB>=3;
+            return railsA>=5 && railsB>=5;
         }
         static int Luma(Color c) { return (2*c.R+3*c.G+c.B)/6; }
         int Luma(Bitmap bit,double x,int y) {
@@ -214,18 +220,48 @@ namespace TVHotkeys {
         static bool CloseColor(Color c,int r,int g,int b) {
             return Math.Abs(c.R-r)<=24 && Math.Abs(c.G-g)<=24 && Math.Abs(c.B-b)<=24;
         }
-        int CountSeams(Bitmap bit,bool zombie,int count) {
-            double x=count==6?(zombie?716:333):(zombie?708:323);
+        // Six-slot zombie dividers are nine pixels wide. Seven-slot dividers are only one.
+        bool WideDivider(Bitmap bit,int x) {
             int hits=0;
-            for(int i=0;i<count-1;i++)
-                if(Seam(bit,zombie,x+i*Step(count))) hits++;
+            foreach(int y in SeamRows) {
+                var p=At(x,y);
+                if(IsDivider(bit.GetPixel(p.X,p.Y)) && IsDivider(bit.GetPixel(At(x-2,y).X,p.Y)) &&
+                   IsDivider(bit.GetPixel(At(x+2,y).X,p.Y))) hits++;
+            }
+            return hits>=5;
+        }
+        static bool IsDivider(Color c) {
+            return Math.Abs(c.R-68)<=12 && Math.Abs(c.G-69)<=12 && Math.Abs(c.B-104)<=12;
+        }
+        int CountSeams(Bitmap bit,bool zombie,int count) {
+            int x=count==6?(zombie?716:333):(zombie?708:323);
+            int hits=0;
+            for(int i=0;i<count-1;i++,x+=Step(count)) {
+                if(zombie && count==6 ? WideDivider(bit,x) : Seam(bit,zombie,x)) hits++;
+            }
             return hits;
         }
         int DetectCount(Bitmap bit,bool zombie) {
             var a=At(zombie?650:260,76);
             var b=At(zombie?1015:630,129);
             if(a.X<0 || a.Y<0 || b.X>=bit.Width || b.Y>=bit.Height) return 0;
-            int six=CountSeams(bit,zombie,6),seven=CountSeams(bit,zombie,7);
+            if(zombie) {
+                int varied=0;
+                foreach(int row in SeamRows) {
+                    int low=255,high=0;
+                    for(int x=677;x<1000;x+=15) {
+                        int v=Luma(bit,x,row);
+                        low=Math.Min(low,v);
+                        high=Math.Max(high,v);
+                    }
+                    if(high-low>=18) varied++;
+                }
+                if(varied<3) return 0;
+            }
+            int six=CountSeams(bit,zombie,6);
+            if(zombie && six>=2) return 6;
+            int seven=CountSeams(bit,zombie,7);
+            if(zombie) return six==0 && seven>=2?7:0;
             if(six>=3 && six>=seven+2) return 6;
             if(seven>=3 && seven>=six+2) return 7;
             return 0;
@@ -253,14 +289,20 @@ namespace TVHotkeys {
             var points=cfg.Points(Count(cfg.Zombie));
             return Calibrated(points,cfg.Zombie,size)?Interpolate(points,index):center;
         }
-        internal static bool Detect(Bitmap bit,Size size,out Layout map) {
+        internal static bool HasHud(Bitmap bit,Size size) {
+            foreach(var option in Options(size)) if(option.HasRails(bit)) return true;
+            return false;
+        }
+        internal static bool Detect(Bitmap bit,Size size,out Layout map,bool? onlySide=null) {
             map=new Layout();
             foreach(var option in Options(size)) {
                 if(!option.HasRails(bit)) continue;
                 var candidate=option;
-                candidate.plants=option.DetectCount(bit,false);
-                candidate.zombies=option.DetectCount(bit,true);
-                if(candidate.plants!=0 && candidate.zombies!=0) { map=candidate;return true; }
+                if(onlySide!=true) candidate.plants=option.DetectCount(bit,false);
+                if(onlySide!=false) candidate.zombies=option.DetectCount(bit,true);
+                if(onlySide.HasValue ? candidate.Count(onlySide.Value)!=0 : candidate.plants!=0 && candidate.zombies!=0) {
+                    map=candidate;return true;
+                }
                 if(map.plants==0 && map.zombies==0 && (candidate.plants!=0 || candidate.zombies!=0)) map=candidate;
             }
             return map.plants!=0 || map.zombies!=0;
@@ -277,9 +319,13 @@ namespace TVHotkeys {
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int code);
         [DllImport("user32.dll",SetLastError=true)] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
         internal static bool Down(Keys key) { return GetAsyncKeyState((int)key)<0; }
+        internal static Keys Modifiers() {
+            return (Down(Keys.ControlKey)?Keys.Control:Keys.None) |
+                   (Down(Keys.ShiftKey)?Keys.Shift:Keys.None) | (Down(Keys.Menu)?Keys.Alt:Keys.None);
+        }
+        internal static bool WindowsKey() { return Down(Keys.LWin) || Down(Keys.RWin); }
         internal static bool Busy() {
-            return Down(Keys.ControlKey) || Down(Keys.ShiftKey) || Down(Keys.Menu) ||
-                Down(Keys.LWin) || Down(Keys.RWin) || Down(Keys.LButton) || Down(Keys.RButton) || Down(Keys.MButton);
+            return WindowsKey() || Down(Keys.LButton) || Down(Keys.RButton) || Down(Keys.MButton);
         }
         internal static bool Bounds(IntPtr h,out Rectangle bounds) {
             Rect r;
@@ -290,13 +336,15 @@ namespace TVHotkeys {
             bounds = new Rectangle(p.X,p.Y,r.right,r.bottom);
             return true;
         }
-        internal static bool ReadHud(Rectangle b,out Layout layout) {
+        internal static bool ReadHud(Rectangle b,out Layout layout,bool? side=null) {
             int height=0;
             foreach(var m in Layout.Options(b.Size)) height=Math.Max(height,m.At(0,146).Y+2);
             using (var bit=new Bitmap(b.Width,height))
             using (var g=Graphics.FromImage(bit)) {
                 g.CopyFromScreen(b.Location,Point.Empty,bit.Size);
-                return Layout.Detect(bit,b.Size,out layout);
+                if(side.HasValue) return Layout.Detect(bit,b.Size,out layout,side);
+                layout=new Layout();
+                return Layout.HasHud(bit,b.Size);
             }
         }
         static IntPtr Coord(Point p) { return (IntPtr)((p.Y<<16)|p.X); }
